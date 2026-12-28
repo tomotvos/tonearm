@@ -237,3 +237,26 @@ async def test_refresh_owntone_failure_is_502(api):
     resp = await http.post("/api/refresh")
     assert resp.status == 502
     assert (await resp.json())["error"]
+
+
+async def test_page_and_event_stream_carry_the_same_ui_version(aiohttp_client, make_service, tmp_path):
+    (tmp_path / "index.html").write_text('<link href="/static/style.css"><script src="/static/app.js"></script>')
+    (tmp_path / "style.css").write_text("a{}")
+    (tmp_path / "app.js").write_text("one()")
+
+    async def versions():
+        svc, _, _, _ = make_service()
+        http = await aiohttp_client(create_app(svc, tmp_path))
+        html = await (await http.get("/")).text()
+        events = await http.get("/api/events")
+        version = (await read_event(events))["ui_version"]
+        events.close()
+        assert f'"/static/app.js?v={version}"' in html
+        assert f'"/static/style.css?v={version}"' in html
+        assert (await http.get(f"/static/app.js?v={version}")).status == 200
+        return version
+
+    before = await versions()
+    assert await versions() == before
+    (tmp_path / "app.js").write_text("two()")
+    assert await versions() != before

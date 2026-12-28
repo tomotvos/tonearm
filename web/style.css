@@ -107,7 +107,10 @@ header.brand {
 }
 .icon-btn[hidden] { display: none; }
 .icon-btn:disabled { opacity: 0.5; cursor: default; }
-.icon-btn.refresh { flex: none; }
+.icon-btn.refresh { flex: none; width: 44px; padding-inline: 0; }
+.icon-btn.refresh svg { width: 22px; height: 22px; fill: currentColor; }
+.icon-btn.refresh.busy svg { animation: spin 900ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .icon-btn.gear {
   flex: none;
   padding-inline: 0;
@@ -347,4 +350,5 @@ header.brand {
 
 @media (prefers-reduced-motion: reduce) {
   .meter-fill, .switch span, .switch span::after { transition: none; }
+  .icon-btn.refresh.busy svg { animation: none; }
 }

@@ -145,7 +145,8 @@ Example: `curl -X POST http://tonearm.local/api/stop`
 - **"… needs pairing":** the speaker wants a PIN. Turn it on, then enter the PIN it displays.
 - **Input unavailable:** check `arecord -l`. Inputs are stored by ALSA card name (`plughw:CARD=CODEC,DEV=0`), so they survive changes in card numbering.
 - **"Can't reach Tonearm":** the page has heard nothing from the Pi for 8 s. It reconnects by itself. If it doesn't, check that the Pi is on the network.
-- **"Couldn't connect":** OwnTone couldn't start that speaker. During needle-drop playback Tonearm retries a default speaker after 15 s, then at growing intervals up to 5 minutes. **Refresh** retries at once.
+- **After an upgrade:** open pages reload themselves within a few seconds. A page from before this was added needs one manual reload.
+- **"Couldn't connect":** OwnTone couldn't start that speaker. During needle-drop playback Tonearm retries a default speaker after 15 s, then at growing intervals up to 5 minutes. The refresh button above the speaker list retries at once.
 - **A speaker's Chromecast entry is missing:** when a speaker offers both AirPlay and Chromecast, only AirPlay is listed, because using both at once makes one fail. A Chromecast entry that is on or starred stays listed.
 - **Speakers appear and disappear:** new speakers are shown after 10 s, and a speaker that drops off stays listed as unavailable for 30 s. This stops the list jumping around while you tap it.
 

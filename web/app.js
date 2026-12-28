@@ -1,3 +1,4 @@
+const UI_VERSION = new URL(document.currentScript.src).searchParams.get("v");
 const MIN_DB = -90;
 const VOLUME_SEND_INTERVAL_MS = 250;
 const RECONNECT_DELAY_MS = 3000;
@@ -106,6 +107,7 @@ function describe(s) {
 const PLAY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5v13l11-6.5z"/></svg>';
 const STOP_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/></svg>';
 const STAR_ICON = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.2l2.4 5 5.4.6-4 3.7 1.1 5.3L10 14.1l-4.9 2.7 1.1-5.3-4-3.7 5.4-.6z"/></svg>';
+const REFRESH_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>';
 const GEAR_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94a7.07 7.07 0 0 0 .06-.94 7.07 7.07 0 0 0-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.62l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7 7 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.4h-3.84a.48.48 0 0 0-.48.4l-.36 2.54a7 7 0 0 0-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.71 8.86a.48.48 0 0 0 .12.62l2.03 1.58a7.3 7.3 0 0 0 0 1.88l-2.03 1.58a.49.49 0 0 0-.12.62l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.04.7 1.62.94l.36 2.54c.05.23.24.4.48.4h3.84c.24 0 .44-.17.48-.4l.36-2.54a7 7 0 0 0 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.62zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>';
 
 async function apiCall(path, method, body) {
@@ -373,7 +375,8 @@ let speakersSection, speakersHeadEl, speakersCountEl, speakersNoticeEl, refreshB
 
 function buildSpeakersSkeleton() {
   speakersCountEl = el("span");
-  refreshBtn = el("button", { class: "icon-btn refresh", type: "button", onclick: onRefresh, text: "Refresh" });
+  refreshBtn = el("button", { class: "icon-btn refresh", type: "button", onclick: onRefresh, "aria-label": "Refresh speakers", title: "Refresh speakers" });
+  refreshBtn.innerHTML = REFRESH_ICON;
   speakersHeadEl = el("div", { class: "speakers-head" }, el("h2", { text: "The Line-up" }), speakersCountEl, refreshBtn);
   speakersSection = el("section", { class: "speakers", "aria-label": "Speakers" }, speakersHeadEl);
   return speakersSection;
@@ -646,7 +649,7 @@ function update() {
   retryBtn.hidden = !unreachable;
   speakersSection.inert = unreachable || !snap;
   refreshBtn.disabled = refreshPending;
-  refreshBtn.textContent = refreshPending ? "Checking…" : "Refresh";
+  refreshBtn.classList.toggle("busy", refreshPending);
   if (unreachable) {
     updateUnreachable();
     return;
@@ -679,6 +682,7 @@ function connect() {
     unreachable = false;
     lastMessageAt = Date.now();
     snap = JSON.parse(ev.data);
+    if (snap.ui_version !== UI_VERSION) reloadOnce(snap.ui_version);
     if (localError && snap.speakers.some(sp => sp.selected && localError.key === `PUT /api/speakers/${sp.id}`)) localError = null;
     update();
   };
@@ -689,6 +693,13 @@ function connect() {
       if (!reconnectTimer) reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS);
     }
   };
+}
+
+// Remembering the version stops a reload loop if the browser serves an old copy again.
+function reloadOnce(version) {
+  if (sessionStorage.getItem("reloadedFor") === version) return;
+  sessionStorage.setItem("reloadedFor", version);
+  location.reload();
 }
 
 function reconnectNow() {

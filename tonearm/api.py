@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 
@@ -29,11 +30,19 @@ async def _body(request):
     return data
 
 
-def _sse(snapshot):
-    return f"data: {json.dumps(snapshot)}\n\n".encode()
+def _ui_version(web_dir):
+    digest = hashlib.sha256()
+    for path in sorted(p for p in web_dir.rglob("*") if p.is_file()):
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def create_app(service, web_dir: Path) -> web.Application:
+    ui_version = _ui_version(web_dir)
+
+    def _sse(snapshot):
+        return f"data: {json.dumps({**snapshot, 'ui_version': ui_version})}\n\n".encode()
+
     def ok():
         return web.json_response(service.snapshot())
 
@@ -124,14 +133,17 @@ def create_app(service, web_dir: Path) -> web.Application:
                     await resp.write(b": keepalive\n\n")
                     continue
                 await resp.write(_sse(snapshot))
-        except ConnectionResetError:
+        except ConnectionError:
             pass
         finally:
             service.unsubscribe(queue)
         return resp
 
     async def index(request):
-        return web.FileResponse(web_dir / "index.html")
+        html = (web_dir / "index.html").read_text()
+        for asset in ("/static/app.js", "/static/style.css"):
+            html = html.replace(f'"{asset}"', f'"{asset}?v={ui_version}"')
+        return web.Response(text=html, content_type="text/html")
 
     async def favicon(request):
         return web.FileResponse(web_dir / "favicon.ico", headers={"Content-Type": "image/x-icon"})
