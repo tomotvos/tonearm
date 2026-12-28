@@ -85,6 +85,13 @@ def create_app(service, web_dir: Path) -> web.Application:
             return web.json_response({"error": str(e)}, status=502)
         return ok()
 
+    async def refresh(request):
+        try:
+            await asyncio.shield(service.refresh())
+        except OwnToneError as e:
+            return web.json_response({"error": str(e)}, status=502)
+        return ok()
+
     async def default_speakers(request):
         ids = (await _body(request)).get("ids")
         if not _is_str_list(ids):
@@ -141,6 +148,7 @@ def create_app(service, web_dir: Path) -> web.Application:
     app.router.add_get("/api/events", events)
     app.router.add_post("/api/play", play)
     app.router.add_post("/api/stop", stop)
+    app.router.add_post("/api/refresh", refresh)
     app.router.add_put("/api/auto-on", auto_on)
     app.router.add_put("/api/speakers/{id}", speaker)
     app.router.add_put("/api/default-speakers", default_speakers)

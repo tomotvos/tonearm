@@ -12,6 +12,7 @@ class Settings:
     input: str | None = None
     default_speakers: list[str] = field(default_factory=list)
     auto_on: bool = True
+    speaker_names: dict[str, str] = field(default_factory=dict)
 
 
 def load(path: Path) -> Settings:
@@ -32,6 +33,8 @@ def load(path: Path) -> Settings:
         settings.default_speakers = [s for s in data["default_speakers"] if isinstance(s, str)]
     if isinstance(data.get("auto_on"), bool):
         settings.auto_on = data["auto_on"]
+    if isinstance(data.get("speaker_names"), dict):
+        settings.speaker_names = {k: v for k, v in data["speaker_names"].items() if isinstance(v, str)}
     return settings
 
 

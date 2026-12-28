@@ -62,12 +62,14 @@ class OwnToneClient:
             raise OwnToneError(f"unexpected /api/outputs response: {e!r}") from e
 
     async def set_outputs(self, ids: list[str]) -> None:
-        await self._request("PUT", "/api/outputs/set", body={"outputs": list(ids)})
+        await self._request("PUT", "/api/outputs/set", body={"outputs": list(ids)},
+                            timeout=self._play_timeout)
 
     async def update_output(self, output_id: str, *, selected: bool | None = None,
                             volume: int | None = None, pin: str | None = None) -> None:
         body = {k: v for k, v in (("selected", selected), ("volume", volume), ("pin", pin)) if v is not None}
-        await self._request("PUT", f"/api/outputs/{output_id}", body=body)
+        await self._request("PUT", f"/api/outputs/{output_id}", body=body,
+                            timeout=self._play_timeout if selected or pin else None)
 
     async def find_track_uri(self, path: str) -> str | None:
         data = await self._request("GET", "/api/search",

@@ -105,6 +105,9 @@ header.brand {
   letter-spacing: 0.08em;
   font-size: 14px;
 }
+.icon-btn[hidden] { display: none; }
+.icon-btn:disabled { opacity: 0.5; cursor: default; }
+.icon-btn.refresh { flex: none; }
 .icon-btn.gear {
   flex: none;
   padding-inline: 0;
@@ -255,7 +258,8 @@ header.brand {
 .switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 .speakers { display: grid; gap: 10px; }
-.speakers-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-inline: 4px; }
+.speakers[inert] { opacity: 0.45; }
+.speakers-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-inline: 4px; }
 .speakers-head h2 { margin: 0; white-space: nowrap; font-family: var(--display); font-weight: 700; font-size: 14px; text-transform: uppercase; letter-spacing: 0.2em; }
 .speakers-head span { font-size: 13px; color: var(--muted); text-align: right; }
 
@@ -280,6 +284,7 @@ header.brand {
 .spk-name { flex: 1; min-width: 0; }
 .spk-name b { display: block; font-size: 17px; overflow-wrap: anywhere; }
 .spk-name small { color: var(--muted); font-size: 12.5px; }
+.spk-name small.failed { color: var(--cherry); font-weight: 700; }
 .star {
   width: 44px; height: 44px; border-radius: 10px; border: 0; background: transparent; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center; color: var(--line-soft);

@@ -110,6 +110,7 @@ The API is for Home Assistant, Siri Shortcuts, scripts and so on. There is no au
 | `GET /api/events` | Server-sent events stream of the same snapshot |
 | `POST /api/play` `{"speakers": [ids]?}` | Play now. With no speakers given, it uses the ones currently on, or else the defaults |
 | `POST /api/stop` | Stop and hold until the record ends |
+| `POST /api/refresh` | Re-read the speakers from OwnTone now, and retry default speakers that failed to connect |
 | `PUT /api/auto-on` `{"enabled": bool}` | Auto-on switch |
 | `PUT /api/speakers/{id}` `{"selected"?, "volume"?, "pin"?}` | Turn a speaker on or off, set its volume (0–100), or submit a 4-digit PIN |
 | `PUT /api/default-speakers` `{"ids": [ids]}` | Set the auto-on speakers |
@@ -124,6 +125,9 @@ Example: `curl -X POST http://tonearm.local/api/stop`
 - **Playback starts late on a Mac speaker:** macOS asks "Allow AirPlay?" for each new stream from OwnTone, and OwnTone waits until you answer. Tonearm keeps everything captured in the meantime, so the record plays in full but later by that much. Real speakers (HomePod, Sonos, Apple TV) don't prompt.
 - **"… needs pairing":** the speaker wants a PIN. Turn it on, then enter the PIN it displays.
 - **Input unavailable:** check `arecord -l`. Inputs are stored by ALSA card name (`plughw:CARD=CODEC,DEV=0`), so they survive changes in card numbering.
+- **"Can't reach Tonearm":** the page has heard nothing from the Pi for 8 s. It reconnects by itself. If it doesn't, check that the Pi is on the network.
+- **"Couldn't connect":** OwnTone couldn't start that speaker. During needle-drop playback Tonearm retries a default speaker after 15 s, then at growing intervals up to 5 minutes. **Refresh** retries at once.
+- **A speaker's Chromecast entry is missing:** when a speaker offers both AirPlay and Chromecast, only AirPlay is listed, because using both at once makes one fail. A Chromecast entry that is on or starred stays listed.
 - **Speakers appear and disappear:** new speakers are shown after 10 s, and a speaker that drops off stays listed as unavailable for 30 s. This stops the list jumping around while you tap it.
 
 ## Development

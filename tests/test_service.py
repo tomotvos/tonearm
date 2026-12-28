@@ -1,6 +1,7 @@
 import array
 import asyncio
 import contextlib
+import dataclasses
 import logging
 
 import pytest
@@ -1025,3 +1026,177 @@ async def test_join_failure_is_logged_and_playback_continues(make_service, caplo
     assert "could not add Den" in caplog.text
     assert svc.gate.state is State.PLAYING
     assert pipe.is_open
+
+
+async def test_failed_start_does_not_mark_a_reachable_owntone_as_down(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+
+    async def reject(uri):
+        raise OwnToneError("POST /api/queue/items/add returned HTTP 500")
+
+    client.play_uri = reject
+    await start_by_needle_drop(svc, clock)
+    assert svc.snapshot()["error"] is not None
+    assert svc.snapshot()["owntone_up"] is True
+
+
+async def test_poll_picks_up_a_change_owntone_never_announced(make_service, monkeypatch):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    client.outputs_list = [dataclasses.replace(o, volume=77) for o in client.outputs_list]
+    await svc._poll_outputs()
+    assert [s["volume"] for s in svc.snapshot()["speakers"]] == [77, 77, 77]
+
+
+async def test_poll_tolerates_one_failure_then_reports_owntone_down_and_recovers(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    client.fail = True
+    await svc._poll_outputs()
+    assert svc.owntone_up is True
+    await svc._poll_outputs()
+    assert svc.owntone_up is False
+    client.fail = False
+    await svc._poll_outputs()
+    assert svc.owntone_up is True
+
+
+async def test_poll_waits_while_a_start_is_in_progress(make_service):
+    svc, client, pipe, clock = make_service()
+    async with svc._lock:
+        await svc._poll_outputs()
+    assert client.calls == []
+
+
+def _deselect(client, output_id):
+    client.outputs_list = [dataclasses.replace(o, selected=False) if o.id == output_id else o
+                           for o in client.outputs_list]
+
+
+def _speaker(svc, output_id):
+    return next(s for s in svc.snapshot()["speakers"] if s["id"] == output_id)
+
+
+async def test_default_speaker_owntone_silently_dropped_at_start_is_reported_and_retried(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    await start_by_needle_drop(svc, clock)
+    _deselect(client, "2")
+    await svc.refresh_outputs()
+    assert _speaker(svc, "2")["connect_failed"] is True
+    assert _speaker(svc, "2")["retrying"] is True
+    assert _speaker(svc, "1")["connect_failed"] is False
+    await svc.tick()
+    await svc.drain()
+    assert _selects(client, "2") == []
+    clock.advance(service_module.JOIN_RETRY_MIN_S)
+    feed(svc, clock, LOUD_CHUNK, 0.1)
+    await svc.tick()
+    await svc.drain()
+    assert len(_selects(client, "2")) == 1
+    assert _speaker(svc, "2")["connect_failed"] is False
+    assert _speaker(svc, "2")["selected"] is True
+
+
+async def test_speaker_turned_off_in_another_app_mid_record_is_left_off(make_service):
+    svc, client, pipe, clock = make_service()
+    await start_by_needle_drop(svc, clock)
+    await svc.refresh_outputs()
+    _deselect(client, "2")
+    await svc.refresh_outputs()
+    clock.advance(service_module.JOIN_RETRY_MIN_S)
+    feed(svc, clock, LOUD_CHUNK, 0.1)
+    await svc.tick()
+    await svc.drain()
+    assert _selects(client, "2") == []
+    assert _speaker(svc, "2")["connect_failed"] is False
+
+
+async def test_failed_join_is_retried_with_growing_delay(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    den = await _vanish(svc, client, "2")
+    await start_by_needle_drop(svc, clock)
+    await _reappear(svc, client, den)
+    attempts = []
+
+    async def reject(output_id, *, selected=None, volume=None, pin=None):
+        attempts.append(clock())
+        raise OwnToneError("nope")
+
+    client.update_output = reject
+    for _ in range(100):
+        await svc.tick()
+        await svc.drain()
+        feed(svc, clock, LOUD_CHUNK, 1.0)
+    gaps = [b - a for a, b in zip(attempts, attempts[1:])]
+    assert gaps == pytest.approx([15, 30], abs=1.5)
+    assert _speaker(svc, "2")["connect_failed"] is True
+
+
+async def test_failed_speaker_is_not_retried_after_stop(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    await start_by_needle_drop(svc, clock)
+    _deselect(client, "2")
+    await svc.refresh_outputs()
+    await svc.stop()
+    clock.advance(service_module.JOIN_RETRY_MIN_S)
+    await svc.tick()
+    await svc.drain()
+    assert _selects(client, "2") == []
+    assert _speaker(svc, "2")["connect_failed"] is False
+
+
+async def test_missing_default_speaker_keeps_its_name_across_restart(make_service, tmp_path):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    restarted, client2, _, _ = make_service(settings=load(tmp_path / "settings.json"))
+    client2.outputs_list = []
+    await restarted.refresh_outputs()
+    snap = restarted.snapshot()
+    assert snap["missing_default_speakers"] == ["1", "2"]
+    assert snap["missing_default_names"] == {"1": "Kitchen", "2": "Den"}
+
+
+async def test_refresh_rereads_speakers_and_retries_failed_ones_at_once(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    await start_by_needle_drop(svc, clock)
+    _deselect(client, "2")
+    await svc.refresh_outputs()
+    await svc.refresh()
+    await svc.drain()
+    assert len(_selects(client, "2")) == 1
+
+
+async def test_refresh_reports_owntone_down(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+    client.fail = True
+    with pytest.raises(OwnToneError):
+        await svc.refresh()
+    assert svc.owntone_up is False
+
+
+async def test_chromecast_twin_of_an_airplay_speaker_is_hidden_unless_in_use(make_service):
+    svc, client, pipe, clock = make_service()
+    client.outputs_list += [Output("8", "Kitchen", "Chromecast", False, 50, False),
+                            Output("9", "Porch", "Chromecast", False, 50, False)]
+    await svc.refresh_outputs()
+    assert [s["id"] for s in svc.snapshot()["speakers"]] == ["1", "2", "3", "9"]
+    await svc.set_speaker("8", selected=True)
+    assert "8" in [s["id"] for s in svc.snapshot()["speakers"]]
+
+
+async def test_speaker_that_will_not_turn_on_is_named_in_the_error(make_service):
+    svc, client, pipe, clock = make_service()
+    await svc.refresh_outputs()
+
+    async def reject(output_id, *, selected=None, volume=None, pin=None):
+        raise OwnToneError(f"PUT /api/outputs/{output_id} returned HTTP 400")
+
+    client.update_output = reject
+    with pytest.raises(OwnToneError, match="Couldn’t connect to Den"):
+        await svc.set_speaker("2", selected=True)

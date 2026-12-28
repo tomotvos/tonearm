@@ -73,7 +73,7 @@ async def test_other_calls_still_use_short_timeout(fake):
     async with aiohttp.ClientSession() as session:
         client = OwnToneClient(fake.url, session, timeout_s=0.2, play_timeout_s=1.0)
         with pytest.raises(OwnToneError):
-            await client.set_outputs(["1"])
+            await client.outputs()
 
 
 async def test_stop(client, fake):
@@ -139,3 +139,11 @@ async def test_missing_websocket_port_raises(client, fake):
     events = client.notifications()
     with pytest.raises(OwnToneError):
         await events.__anext__()
+
+
+async def test_turning_speakers_on_waits_as_long_as_owntone_needs(fake):
+    fake.delay_s = 0.4
+    async with aiohttp.ClientSession() as session:
+        client = OwnToneClient(fake.url, session, timeout_s=0.2, play_timeout_s=1.0)
+        await client.set_outputs(["1"])
+        await client.update_output("1", selected=True)

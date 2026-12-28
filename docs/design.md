@@ -50,7 +50,7 @@ One Python service, `tonearm`, run by systemd and ordered after `owntone.service
 | `api.py` | REST API, SSE event stream, static UI |
 | `web/` | `index.html`, `app.js`, `style.css`, with no build step |
 
-OwnTone is the source of truth for speakers, volume and pairing. The service stores only what OwnTone does not: the input, the default speaker set and the auto-on switch. The input is stored by ALSA card name (`plughw:CARD=<id>,DEV=<n>`), so it survives changes in card numbering.
+OwnTone is the source of truth for speakers, volume and pairing. The service stores only what OwnTone does not: the input, the default speaker set (with names, so an offline one can be named) and the auto-on switch. The input is stored by ALSA card name (`plughw:CARD=<id>,DEV=<n>`), so it survives changes in card numbering.
 
 ## Auto-on state machine (`gate.py`)
 
@@ -82,13 +82,15 @@ Rules:
 - Capture runs continuously on the selected input. Each chunk feeds the gate and the rolling buffer.
 - **Start** (auto or manual) always happens in this order:
   1. `PUT /api/outputs/set` with the speaker IDs.
-  2. `POST /api/queue/items/add?uris=<pipe track uri>&clear=true&playback=start`. This call can block while a receiver waits for the user, so it gets a 20 s timeout; other calls get 5 s.
+  2. `POST /api/queue/items/add?uris=<pipe track uri>&clear=true&playback=start`. This call can block while a receiver waits for the user, so it gets a 20 s timeout, as do calls that turn speakers on; other calls get 5 s.
   3. Open the pipe, write the buffered audio, then stream live chunks.
 
   A bare `play` is never used, because it can leave a pipe stuck in pause.
 - **Stop:** `PUT /api/player/stop`, then close the pipe.
 - The pipe's library track is looked up once: the library track whose path equals `TONEARM_PIPE`.
 - **Live updates:** the service subscribes to OwnTone's websocket for `outputs`, `player` and `volume` events. On each event it re-reads the affected state and pushes a combined snapshot (plus gate state, countdown and level) to browsers via SSE.
+- **Polling:** speakers are also re-read every 10 s, so a missed event corrects itself. Two failed polls in a row mark OwnTone unavailable; one success clears it.
+- **Failed speakers:** OwnTone reports success even when a speaker fails to connect, and silently deselects it. After each start the service compares the selection with what it asked for, flags speakers that did not connect, and retries default ones during needle-drop playback (15 s, doubling to 5 minutes). A speaker that did connect and was later turned off elsewhere is left off.
 - **Resilience:** if OwnTone drops playback while the gate is PLAYING, the start sequence is re-run. Playback stopped from outside Tonearm is respected.
 - **Speaker presence:** a newly discovered speaker is shown after 10 s. A speaker that disappears stays listed as unavailable for 30 s. This keeps the list stable while devices flap.
 - **Volume:** `PUT /api/outputs/{id}` with `{"volume": n}`.
@@ -103,6 +105,7 @@ Rules:
 | `GET /api/events` | SSE stream of the same snapshot on change |
 | `POST /api/play` `{speakers?}` | Manual play. Speakers default to the current selection |
 | `POST /api/stop` | Stop → HELD |
+| `POST /api/refresh` | Re-read speakers now and retry failed defaults |
 | `PUT /api/auto-on` `{enabled}` | Auto-on switch |
 | `PUT /api/speakers/{id}` `{selected?, volume?, pin?}` | Toggle, volume, PIN |
 | `PUT /api/default-speakers` `{ids}` | Set the auto-on speaker set |
@@ -111,7 +114,7 @@ Rules:
 
 ## Error handling
 
-- **OwnTone unreachable:** the gate keeps running and the UI shows "OwnTone unavailable". If the gate is still PLAYING when OwnTone returns, the start sequence is re-run. The websocket reconnects with backoff.
+- **OwnTone unreachable:** the gate keeps running and the UI shows "Speakers not ready". If the gate is still PLAYING when OwnTone returns, the start sequence is re-run. The websocket reconnects with backoff.
 - **Input missing or `arecord` exits:** capture restarts with backoff and the UI shows "Input unavailable". No audio reads as stylus up, so playback ends through the normal quiet timeout.
 - **Default speaker offline or unpaired:** play to the available speakers; the UI flags the rest. Selecting an unpaired speaker reports that it needs pairing.
 - **Pipe writes stall:** the bounded queue (30 s) drops chunks and logs; capture and the gate are never blocked.

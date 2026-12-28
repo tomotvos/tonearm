@@ -221,3 +221,19 @@ async def test_events_stream_snapshots(api):
     else:
         raise AssertionError("never saw the playing state")
     resp.close()
+
+
+async def test_refresh_rereads_speakers(api):
+    http, svc, client = api
+    resp = await http.post("/api/refresh")
+    assert resp.status == 200
+    assert ("outputs",) in client.calls
+    assert len((await resp.json())["speakers"]) == 3
+
+
+async def test_refresh_owntone_failure_is_502(api):
+    http, svc, client = api
+    client.fail = True
+    resp = await http.post("/api/refresh")
+    assert resp.status == 502
+    assert (await resp.json())["error"]

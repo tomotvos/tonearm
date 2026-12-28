@@ -20,6 +20,10 @@ EXTERNAL_STOP_GRACE_S = 15.0
 LEVEL_BROADCAST_INTERVAL_S = 0.2
 SPEAKER_APPEAR_DELAY_S = 10.0
 SPEAKER_GONE_GRACE_S = 30.0
+POLL_INTERVAL_S = 10.0
+POLL_FAILURES_BEFORE_DOWN = 2
+JOIN_RETRY_MIN_S = 15.0
+JOIN_RETRY_MAX_S = 300.0
 LEGACY_INPUT_ID_RE = re.compile(r"^plughw:\d+,\d+$")
 NO_SPEAKERS_ERROR = "No speakers to play to: set default speakers, or select speakers and press Play"
 AUTO_WAITING_FOR_SPEAKER_ERROR = ("None of your default speakers are available — Tonearm will start as soon as "
@@ -31,6 +35,12 @@ class _Presence:
     output: object
     state: str  # "pending" (hidden, newly seen), "available", "gone" (grace)
     since: float
+
+
+@dataclasses.dataclass
+class _Join:
+    due_at: float
+    retry_s: float = JOIN_RETRY_MIN_S
 
 
 class Service:
@@ -59,7 +69,11 @@ class Service:
         self._pending_auto = False
         self._playing_speakers = None
         self._playing_auto = False
-        self._joinable = set()
+        self._joins = {}
+        self._unconfirmed = set()
+        self._connect_failed = set()
+        self._poll_failures = 0
+        self._refresh_lock = asyncio.Lock()
         self._declined = set()
         self._checked_leftover_playback = False
         self._last_start_attempt = -math.inf
@@ -80,7 +94,8 @@ class Service:
                 self._save_settings()
         if self.settings.input:
             self.capture.start(self.settings.input)
-        self._loops = [asyncio.create_task(self._owntone_loop()), asyncio.create_task(self._tick_loop())]
+        self._loops = [asyncio.create_task(self._owntone_loop()), asyncio.create_task(self._tick_loop()),
+                       asyncio.create_task(self._poll_loop())]
 
     async def close(self):
         for task in self._loops:
@@ -148,24 +163,30 @@ class Service:
             self._last_start_attempt = now
             speakers = self._auto_speakers() if self._pending_auto else self._filter_available(self._pending_start)
             self._spawn(self._start_playback(speakers, retry=True, auto=self._pending_auto))
-        self._join_returning_speakers()
+        self._join_due_speakers()
         self._broadcast()
 
     def _auto_playback_running(self):
         return (self.gate.state is State.PLAYING and self._playing_auto
                 and self._pending_start is None and self._playing_speakers is not None)
 
-    def _join_returning_speakers(self):
-        joinable, self._joinable = self._joinable, set()
-        if not self._auto_playback_running():
+    def _join_due_speakers(self):
+        if self.gate.state is not State.PLAYING:
+            self._joins.clear()
             return
+        if not self._auto_playback_running() or self._lock.locked():
+            return
+        now = self._clock()
         ids = []
         for oid in self.settings.default_speakers:
-            presence = self._presence.get(oid)
-            if (oid in joinable and oid not in self._declined and presence is not None
-                    and presence.state == "available"
-                    and not presence.output.selected and not presence.output.needs_pin):
-                ids.append(oid)
+            join = self._joins.get(oid)
+            if join is None or now < join.due_at or not self._is_available(oid):
+                continue
+            output = self._presence[oid].output
+            if oid in self._declined or output.selected or output.needs_pin:
+                del self._joins[oid]
+                continue
+            ids.append(oid)
         if ids:
             self._spawn(self._join_speakers(ids))
 
@@ -179,7 +200,12 @@ class Service:
                     await self.client.update_output(oid, selected=True)
                 except OwnToneError as e:
                     log.warning("could not add %s to the running playback: %s", name, e)
+                    self._connect_failed.add(oid)
+                    join = self._joins.setdefault(oid, _Join(self._clock()))
+                    join.due_at = self._clock() + join.retry_s
+                    join.retry_s = min(join.retry_s * 2, JOIN_RETRY_MAX_S)
                     continue
+                self._joins.pop(oid, None)
                 log.info("joined %s to the running playback", name)
                 if oid not in self._playing_speakers:
                     self._playing_speakers.append(oid)
@@ -196,6 +222,46 @@ class Service:
                 await self.tick()
             except Exception:
                 log.exception("error during tick")
+
+    async def _poll_loop(self):
+        while True:
+            await asyncio.sleep(POLL_INTERVAL_S)
+            try:
+                await self._poll_outputs()
+            except Exception:
+                log.exception("error polling OwnTone")
+
+    async def _poll_outputs(self):
+        # OwnTone answers nothing else while it connects speakers, so a poll now would only time out.
+        if self._lock.locked():
+            return
+        try:
+            await self.refresh_outputs()
+        except OwnToneError as e:
+            self._poll_failures += 1
+            if self._poll_failures >= POLL_FAILURES_BEFORE_DOWN:
+                if self.owntone_up:
+                    log.warning("OwnTone stopped answering: %s", e)
+                self.owntone_up = False
+        self._broadcast()
+
+    async def _check_owntone(self):
+        try:
+            await self.refresh_outputs()
+        except OwnToneError:
+            self.owntone_up = False
+
+    async def refresh(self):
+        for join in self._joins.values():
+            join.due_at = self._clock()
+        try:
+            await self.refresh_outputs()
+        except OwnToneError:
+            self.owntone_up = False
+            self._broadcast()
+            raise
+        self._join_due_speakers()
+        self._broadcast()
 
     def _apply(self, actions):
         for action in actions:
@@ -272,7 +338,7 @@ class Service:
                     self._pending_start = list(speaker_ids)
                     self._pending_auto = auto
                     self.last_error = str(e)
-                    self.owntone_up = False
+                    await self._check_owntone()
                     self._broadcast()
                     return
                 except Exception as e:
@@ -288,6 +354,8 @@ class Service:
                 self._playing_speakers = list(speaker_ids)
                 self._playing_auto = auto
                 self._started_at = self._clock()
+                self._unconfirmed = set(speaker_ids)
+                self._connect_failed.clear()
                 self.last_error = None
                 self.pipe.open()
                 for chunk in prebuffer:
@@ -305,6 +373,8 @@ class Service:
             self._pending_auto = False
             self._playing_speakers = None
             self._playing_auto = False
+            self._unconfirmed.clear()
+            self._connect_failed.clear()
             try:
                 await self.client.stop()
             except OwnToneError as e:
@@ -380,9 +450,13 @@ class Service:
             output = next((o for o in self.outputs if o.id == output_id), None)
             if selected and output is not None and output.needs_pin:
                 raise OwnToneError(f"{output.name} needs pairing: enter the PIN shown on the device") from e
+            if selected:
+                raise OwnToneError(f"Couldn’t connect to {self._speaker_name(output_id)}. "
+                                   "Wait a moment, then try again.") from e
             raise
         if selected is False:
             self._declined.add(output_id)
+            self._connect_failed.discard(output_id)
         elif selected:
             self._declined.discard(output_id)
         await self.refresh_outputs()
@@ -405,7 +479,7 @@ class Service:
                 self._presence[oid] = _Presence(o, state, now)
             elif presence.state == "gone":
                 self._presence[oid] = _Presence(o, "available", now)
-                self._joinable.add(oid)
+                self._joins[oid] = _Join(now)
             else:
                 presence.output = o
         for oid in list(self._presence):
@@ -424,7 +498,7 @@ class Service:
         for oid, presence in list(self._presence.items()):
             if presence.state == "pending" and now - presence.since >= SPEAKER_APPEAR_DELAY_S:
                 presence.state = "available"
-                self._joinable.add(oid)
+                self._joins[oid] = _Join(now)
             elif presence.state == "gone" and now - presence.since >= SPEAKER_GONE_GRACE_S:
                 del self._presence[oid]
 
@@ -445,10 +519,39 @@ class Service:
                 log.info("speaker gone: %s (%s)", o.name, oid)
 
     async def refresh_outputs(self):
-        fetched = await self.client.outputs()
-        previous, self.outputs = self.outputs, fetched
-        self._log_output_changes(previous, fetched)
-        self._update_presence(self.outputs)
+        async with self._refresh_lock:
+            asked_at = self._clock()
+            fetched = await self.client.outputs()
+            self.owntone_up = True
+            self._poll_failures = 0
+            previous, self.outputs = self.outputs, fetched
+            self._log_output_changes(previous, fetched)
+            self._update_presence(self.outputs)
+            self._remember_default_names()
+            self._check_speakers_connected(asked_at)
+
+    def _remember_default_names(self):
+        names = {oid: self._presence[oid].output.name if oid in self._presence
+                 else self.settings.speaker_names.get(oid) for oid in self.settings.default_speakers}
+        names = {oid: name for oid, name in names.items() if name}
+        if names != self.settings.speaker_names:
+            self.settings.speaker_names = names
+            self._save_settings()
+
+    # OwnTone reports success when a speaker fails to connect, and just deselects it.
+    def _check_speakers_connected(self, asked_at):
+        selected = {o.id for o in self.outputs if o.selected}
+        self._connect_failed -= selected
+        if asked_at < self._started_at:
+            return
+        unconfirmed, self._unconfirmed = self._unconfirmed, set()
+        for oid in unconfirmed - selected - self._declined:
+            if not self._is_available(oid):
+                continue
+            log.warning("%s (%s) did not connect", self._speaker_name(oid), oid)
+            self._connect_failed.add(oid)
+            if self._playing_auto:
+                self._joins[oid] = _Join(self._clock() + JOIN_RETRY_MIN_S, JOIN_RETRY_MIN_S * 2)
 
     async def handle_player_change(self):
         if self.gate.state is not State.PLAYING or self._pending_start is not None:
@@ -472,7 +575,6 @@ class Service:
             got_message = False
             try:
                 await self.refresh_outputs()
-                self.owntone_up = True
                 self._broadcast()
                 if not self._checked_leftover_playback:
                     self._checked_leftover_playback = True
@@ -505,7 +607,7 @@ class Service:
                     self._pending_start = list(self._playing_speakers)
                     self._pending_auto = self._playing_auto
                     self._pipe_uri = None
-            self.owntone_up = False
+            await self._check_owntone()
             self._broadcast()
             if got_message or self._clock() - connected_at >= 10.0:
                 delay = 1.0
@@ -533,6 +635,9 @@ class Service:
             if presence.state == "gone" and oid not in seen:
                 speaker_rows.append(presence.output)
                 seen.add(oid)
+        airplay_names = {o.name for o in speaker_rows if o.type.startswith("AirPlay")}
+        speaker_rows = [o for o in speaker_rows
+                        if o.type != "Chromecast" or o.name not in airplay_names or o.selected or o.id in defaults]
         shown_ids = {oid for oid, p in self._presence.items() if p.state != "pending"}
         return {
             "state": self.gate.state.value,
@@ -543,11 +648,15 @@ class Service:
             "input": self.settings.input,
             "input_available": self.input_available,
             "default_speakers": defaults,
-            "missing_default_speakers": [i for i in defaults if i not in shown_ids] if self.outputs else [],
+            "missing_default_speakers": [i for i in defaults if i not in shown_ids]
+            if self._first_contact_done else [],
+            "missing_default_names": {i: n for i, n in self.settings.speaker_names.items() if i not in shown_ids},
             "speakers": [
                 {"id": o.id, "name": o.name, "type": o.type, "selected": o.selected,
                  "volume": o.volume, "needs_pin": o.needs_pin, "is_default": o.id in defaults,
-                 "available": self._presence[o.id].state == "available"}
+                 "available": self._presence[o.id].state == "available",
+                 "connect_failed": o.id in self._connect_failed,
+                 "retrying": o.id in self._connect_failed and o.id in self._joins}
                 for o in speaker_rows
             ],
             "owntone_up": self.owntone_up,

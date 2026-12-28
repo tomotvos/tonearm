@@ -1,27 +1,24 @@
 const MIN_DB = -90;
 const VOLUME_SEND_INTERVAL_MS = 250;
 const RECONNECT_DELAY_MS = 3000;
+const STALE_AFTER_MS = 8000; // the server sends a snapshot at least once a second
+const REQUEST_TIMEOUT_MS = 30000;
 
 let snap = null;
 let reconnecting = false;
+let unreachable = false;
 let dismissedError = null;
 let localError = null; // { key, message }
 let drawerOpen = false;
 let drawerInputs = null;
 let playStopPending = false;
 let autoOnPending = false;
+let refreshPending = false;
+const switching = new Map(); // speaker id -> on/off state asked for, while the request runs
 
 const speakerNodes = new Map();
 const missingNodes = new Map();
 const dragging = new Map();
-let speakerOrder = null;
-let lastDefaultSpeakers = null;
-
-function sameSet(a, b) {
-  if (a.size !== b.size) return false;
-  for (const x of a) if (!b.has(x)) return false;
-  return true;
-}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -42,18 +39,17 @@ function positionAfter(parent, node, afterNode) {
   else parent.append(node);
 }
 
-function sortInitialOrder(speakers) {
+function sortSpeakers(speakers) {
   return speakers
     .slice()
     .sort((a, b) => {
       if (a.is_default !== b.is_default) return a.is_default ? -1 : 1;
-      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-    })
-    .map(sp => sp.id);
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id);
+    });
 }
 
 function statusText(s) {
-  if (!s.owntone_up) return "OwnTone unavailable";
+  if (!s.owntone_up) return "Speakers not ready";
   if (!s.input_available) return "Turntable not connected";
   if (s.state === "playing") return s.countdown_s !== null ? `Stopping in ${formatCountdown(s.countdown_s)}` : "Playing";
   if (s.state === "held") return "Held until this record ends";
@@ -80,7 +76,7 @@ function names(ids) {
 
 function describe(s) {
   if (!s.owntone_up) {
-    return { lamp: "bad", eyebrow: "OwnTone", body: "Tonearm keeps listening to the turntable and starts playback as soon as OwnTone answers again." };
+    return { lamp: "bad", eyebrow: "One moment", body: "The speaker service (OwnTone) isn’t answering. Tonearm keeps trying, and a playing record starts by itself once it’s back." };
   }
   if (!s.input_available) {
     return { lamp: "bad", eyebrow: "Turntable", body: "Check the USB cable and that the turntable is switched on." };
@@ -115,7 +111,7 @@ const GEAR_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 1
 async function apiCall(path, method, body) {
   const key = `${method} ${path}`;
   try {
-    const opts = { method };
+    const opts = { method, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
     if (body !== undefined) {
       opts.headers = { "Content-Type": "application/json" };
       opts.body = JSON.stringify(body);
@@ -135,7 +131,7 @@ async function apiCall(path, method, body) {
     }
     return res;
   } catch (e) {
-    localError = { key, message: `Network error: ${e.message}` };
+    localError = { key, message: "Tonearm didn’t answer. Try again in a moment." };
     updateBanner();
     return null;
   }
@@ -143,6 +139,49 @@ async function apiCall(path, method, body) {
 
 function putSpeaker(id, fields) {
   return apiCall(`/api/speakers/${encodeURIComponent(id)}`, "PUT", fields);
+}
+
+async function applySnapshot(res) {
+  if (!res || !res.ok) return;
+  try { snap = await res.json(); } catch {}
+}
+
+async function switchSpeaker(id, on) {
+  if (switching.has(id)) return;
+  switching.set(id, on);
+  update();
+  try {
+    await applySnapshot(await putSpeaker(id, { selected: on }));
+  } finally {
+    switching.delete(id);
+    update();
+  }
+}
+
+async function onRefresh() {
+  if (refreshPending) return;
+  refreshPending = true;
+  localError = null;
+  update();
+  try {
+    await applySnapshot(await apiCall("/api/refresh", "POST"));
+  } finally {
+    refreshPending = false;
+    update();
+  }
+}
+
+function friendlyError(message) {
+  return /^(GET|PUT|POST) \/api\//.test(message)
+    ? "The speakers didn’t respond. If a record is playing, Tonearm keeps trying."
+    : message;
+}
+
+function speakerNote(sp) {
+  if (sp.available === false) return "Not on the network right now";
+  if (switching.has(sp.id)) return switching.get(sp.id) ? "Connecting…" : "Turning off…";
+  if (sp.connect_failed) return sp.retrying ? "Couldn’t connect · trying again" : "Couldn’t connect";
+  return sp.type + (sp.is_default ? " · default" : "");
 }
 
 const togglingDefault = new Set();
@@ -158,7 +197,7 @@ function toggleDefault(id) {
   const sp = snap.speakers.find(x => x.id === id);
   const shouldTurnOn = adding && sp && sp.available && !sp.selected && !sp.needs_pin;
   return apiCall("/api/default-speakers", "PUT", { ids: list }).then(res => {
-    if (shouldTurnOn && res && res.ok) return putSpeaker(id, { selected: true });
+    if (shouldTurnOn && res && res.ok) return switchSpeaker(id, true);
     return res;
   }).finally(() => togglingDefault.delete(id));
 }
@@ -195,7 +234,7 @@ async function onAutoOnChange() {
 
 function createSpeakerCard(id) {
   const toggle = el("input", { type: "checkbox", role: "switch" });
-  toggle.addEventListener("change", () => putSpeaker(id, { selected: toggle.checked }));
+  toggle.addEventListener("change", () => switchSpeaker(id, toggle.checked));
 
   const star = el("button", { class: "star", type: "button" });
   star.innerHTML = STAR_ICON;
@@ -266,12 +305,13 @@ function updateSpeakerCard(sp) {
 
   nodes.card.className = `spk ${sp.selected ? "on" : "off"}${unavailable ? " missing" : ""}`;
   nodes.nameB.textContent = sp.name;
-  nodes.nameSmall.textContent = unavailable ? "Unavailable" : sp.type + (sp.is_default ? " · default" : "");
+  nodes.nameSmall.textContent = speakerNote(sp);
+  nodes.nameSmall.className = sp.connect_failed && !switching.has(sp.id) ? "failed" : "";
 
-  nodes.toggle.checked = sp.selected;
+  nodes.toggle.checked = switching.has(sp.id) ? switching.get(sp.id) : sp.selected;
   nodes.toggle.id = `on-${sp.id}`;
   nodes.toggle.setAttribute("aria-label", `Play on ${sp.name}`);
-  nodes.toggle.disabled = unavailable;
+  nodes.toggle.disabled = unavailable || switching.has(sp.id);
 
   nodes.star.setAttribute("aria-pressed", String(sp.is_default));
   nodes.star.setAttribute("aria-label", `${sp.name} is a default speaker`);
@@ -311,7 +351,7 @@ function updateSpeakerCard(sp) {
   return nodes.card;
 }
 
-function updateMissingCard(id) {
+function updateMissingCard(id, name) {
   let node = missingNodes.get(id);
   if (!node) {
     const star = el("button", {
@@ -322,18 +362,19 @@ function updateMissingCard(id) {
     star.addEventListener("click", () => toggleDefault(id));
     node = el("article", { class: "spk missing" },
       el("div", { class: "spk-top" },
-        el("div", { class: "spk-name" }, el("b", { text: "Default speaker offline" }), el("small", { text: id })),
+        el("div", { class: "spk-name" }, el("b", { text: name || "A default speaker" }), el("small", { text: "Not on the network right now · default" })),
         star));
     missingNodes.set(id, node);
   }
   return node;
 }
 
-let speakersSection, speakersHeadEl, speakersCountEl, speakersNoticeEl;
+let speakersSection, speakersHeadEl, speakersCountEl, speakersNoticeEl, refreshBtn;
 
 function buildSpeakersSkeleton() {
   speakersCountEl = el("span");
-  speakersHeadEl = el("div", { class: "speakers-head" }, el("h2", { text: "The Line-up" }), speakersCountEl);
+  refreshBtn = el("button", { class: "icon-btn refresh", type: "button", onclick: onRefresh, text: "Refresh" });
+  speakersHeadEl = el("div", { class: "speakers-head" }, el("h2", { text: "The Line-up" }), speakersCountEl, refreshBtn);
   speakersSection = el("section", { class: "speakers", "aria-label": "Speakers" }, speakersHeadEl);
   return speakersSection;
 }
@@ -346,8 +387,8 @@ function updateSpeakers(s) {
     : "";
 
   const noticeText = !s.owntone_up
-    ? "Speakers appear here when OwnTone is reachable."
-    : (s.speakers.length === 0 ? "No speakers found on the network." : null);
+    ? "Speakers appear here once the speaker service is back."
+    : (s.speakers.length === 0 && s.missing_default_speakers.length === 0 ? "No speakers found on the network." : null);
 
   if (noticeText) {
     if (!speakersNoticeEl) {
@@ -371,35 +412,24 @@ function updateSpeakers(s) {
     if (!idSet.has(id)) { nodes.card.remove(); speakerNodes.delete(id); dragging.delete(id); }
   }
 
-  const defaultSet = new Set(s.default_speakers);
-  const defaultSetChanged = lastDefaultSpeakers !== null && !sameSet(defaultSet, lastDefaultSpeakers);
-  lastDefaultSpeakers = defaultSet;
-
-  if (!speakerOrder || defaultSetChanged) {
-    speakerOrder = sortInitialOrder(s.speakers);
-  } else {
-    speakerOrder = speakerOrder.filter(id => idSet.has(id));
-    for (const sp of s.speakers) {
-      if (!speakerOrder.includes(sp.id)) speakerOrder.push(sp.id);
-    }
-  }
-
-  const byId = new Map(s.speakers.map(sp => [sp.id, sp]));
   let prevNode = speakersHeadEl;
-  for (const [i, id] of speakerOrder.entries()) {
-    const sp = byId.get(id);
-    const cardEl = updateSpeakerCard(sp);
+  const place = (cardEl) => {
+    positionAfter(speakersSection, cardEl, prevNode);
+    prevNode = cardEl;
+  };
+  const placeMissing = () => {
+    for (const id of s.missing_default_speakers) place(updateMissingCard(id, s.missing_default_names[id]));
+  };
+  const sorted = sortSpeakers(s.speakers);
+  const defaultCount = sorted.filter(sp => sp.is_default).length;
+  sorted.forEach((sp, i) => {
+    if (i === defaultCount) placeMissing();
+    place(updateSpeakerCard(sp));
+    const rankEl = speakerNodes.get(sp.id).rank;
     const rankText = `#${i + 1}`;
-    const rankEl = speakerNodes.get(id).rank;
     if (rankEl.textContent !== rankText) rankEl.textContent = rankText;
-    positionAfter(speakersSection, cardEl, prevNode);
-    prevNode = cardEl;
-  }
-  for (const id of s.missing_default_speakers) {
-    const cardEl = updateMissingCard(id);
-    positionAfter(speakersSection, cardEl, prevNode);
-    prevNode = cardEl;
-  }
+  });
+  if (defaultCount === sorted.length) placeMissing();
 
   const missingSet = new Set(s.missing_default_speakers);
   for (const [id, node] of missingNodes) {
@@ -407,7 +437,7 @@ function updateSpeakers(s) {
   }
 }
 
-let lampEl, eyebrowTextNode, h1El, bodyEl, meterFillEl, meterReadoutEl, meterTrackEl, playBtnEl, autoOnEl;
+let lampEl, eyebrowTextNode, h1El, bodyEl, meterFillEl, meterReadoutEl, meterTrackEl, playBtnEl, autoOnEl, retryBtn;
 let lastPlayBtnPlaying = null;
 
 function buildDeckSkeleton() {
@@ -417,6 +447,7 @@ function buildDeckSkeleton() {
   h1El = el("h1");
   bodyEl = el("p");
   const status = el("div", { class: "status", "aria-live": "polite" }, eyebrow, h1El, bodyEl);
+  retryBtn = el("button", { class: "icon-btn", type: "button", onclick: reconnectNow, text: "Try again", hidden: true });
 
   meterFillEl = el("div", { class: "meter-fill" });
   meterReadoutEl = el("span", { class: "readout" });
@@ -444,7 +475,7 @@ function buildDeckSkeleton() {
       el("label", { for: "autoOn" }, "Auto-on", el("span", { class: "hint", text: "Play when the needle drops" })),
       el("span", { class: "switch" }, autoOnEl, el("span"))));
 
-  return el("section", { class: "deck", "aria-label": "Turntable" }, status, meterEl, transport);
+  return el("section", { class: "deck", "aria-label": "Turntable" }, status, retryBtn, meterEl, transport);
 }
 
 function updateDeck(s) {
@@ -480,7 +511,7 @@ function onDismissBanner() {
 }
 
 function updateBanner() {
-  const text = !snap ? null : (localError ? localError.message : (snap.error && snap.error !== dismissedError ? snap.error : null));
+  const text = !snap ? null : (localError ? friendlyError(localError.message) : (snap.error && snap.error !== dismissedError ? friendlyError(snap.error) : null));
   if (text == null) {
     if (bannerEl) { bannerEl.remove(); bannerEl = null; bannerShownText = null; }
     return;
@@ -600,7 +631,26 @@ function buildSkeleton() {
   buildDrawerSkeleton();
 }
 
+function updateUnreachable() {
+  lampEl.className = "lamp bad";
+  eyebrowTextNode.textContent = "No connection";
+  h1El.textContent = "Can’t reach Tonearm";
+  bodyEl.textContent = "Still trying. Check that this device is on the home Wi-Fi and that the Tonearm box has power.";
+  meterReadoutEl.textContent = "";
+  meterFillEl.style.width = "0%";
+  playBtnEl.disabled = true;
+  autoOnEl.disabled = true;
+}
+
 function update() {
+  retryBtn.hidden = !unreachable;
+  speakersSection.inert = unreachable || !snap;
+  refreshBtn.disabled = refreshPending;
+  refreshBtn.textContent = refreshPending ? "Checking…" : "Refresh";
+  if (unreachable) {
+    updateUnreachable();
+    return;
+  }
   if (!snap) {
     h1El.textContent = reconnecting ? "Reconnecting…" : "Connecting…";
     playBtnEl.disabled = true;
@@ -615,26 +665,50 @@ function update() {
 
 let es = null;
 let reconnectTimer = null;
+let lastMessageAt = Date.now();
+let lastConnectAt = Date.now();
 
 function connect() {
+  if (es) es.close();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  lastConnectAt = Date.now();
   es = new EventSource("/api/events");
   es.onmessage = (ev) => {
     reconnecting = false;
+    unreachable = false;
+    lastMessageAt = Date.now();
     snap = JSON.parse(ev.data);
+    if (localError && snap.speakers.some(sp => sp.selected && localError.key === `PUT /api/speakers/${sp.id}`)) localError = null;
     update();
   };
   es.onerror = () => {
     reconnecting = true;
     update();
     if (es.readyState === EventSource.CLOSED) {
-      es.close();
-      if (!reconnectTimer) {
-        reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, RECONNECT_DELAY_MS);
-      }
+      if (!reconnectTimer) reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS);
     }
   };
+}
+
+function reconnectNow() {
+  h1El.textContent = "Connecting…";
+  connect();
+}
+
+// A dropped network leaves the EventSource open but silent, with no error event.
+function checkConnection() {
+  const now = Date.now();
+  if (now - lastMessageAt < STALE_AFTER_MS) return;
+  unreachable = true;
+  update();
+  if (now - lastConnectAt >= STALE_AFTER_MS) connect();
 }
 
 buildSkeleton();
 update();
 connect();
+setInterval(checkConnection, 2000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && Date.now() - lastMessageAt > RECONNECT_DELAY_MS) connect();
+});
