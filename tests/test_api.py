@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import contextlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -202,6 +204,15 @@ async def test_icons_are_served_at_the_root(api):
         assert await touch.read() == b"\x89PNGtouch"
 
 
+async def test_page_embeds_the_home_screen_icon(api, tmp_path):
+    http, svc, client = api
+    page = Path(__file__).parent.parent / "web" / "index.html"
+    (tmp_path / "web" / "index.html").write_text(page.read_text())
+    html = await (await http.get("/")).text()
+    icon = base64.b64encode(b"\x89PNGtouch").decode()
+    assert f'<link rel="apple-touch-icon" href="data:image/png;base64,{icon}">' in html
+
+
 async def read_event(resp):
     while True:
         line = await asyncio.wait_for(resp.content.readline(), 2)
@@ -243,6 +254,7 @@ async def test_page_and_event_stream_carry_the_same_ui_version(aiohttp_client, m
     (tmp_path / "index.html").write_text('<link href="/static/style.css"><script src="/static/app.js"></script>')
     (tmp_path / "style.css").write_text("a{}")
     (tmp_path / "app.js").write_text("one()")
+    (tmp_path / "apple-touch-icon.png").write_bytes(b"\x89PNGtouch")
 
     async def versions():
         svc, _, _, _ = make_service()

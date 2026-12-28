@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -143,6 +144,9 @@ def create_app(service, web_dir: Path) -> web.Application:
         html = (web_dir / "index.html").read_text()
         for asset in ("/static/app.js", "/static/style.css"):
             html = html.replace(f'"{asset}"', f'"{asset}?v={ui_version}"')
+        # iOS 27 shows a letter instead of an apple-touch-icon it has to fetch.
+        icon = base64.b64encode((web_dir / "apple-touch-icon.png").read_bytes()).decode()
+        html = html.replace('"/apple-touch-icon.png"', f'"data:image/png;base64,{icon}"')
         return web.Response(text=html, content_type="text/html")
 
     async def favicon(request):
