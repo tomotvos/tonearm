@@ -386,7 +386,7 @@ function updateSpeakers(s) {
   const hasSpeakers = s.owntone_up && s.speakers.length > 0;
   const availableSpeakers = s.speakers.filter(x => x.available !== false);
   speakersCountEl.textContent = hasSpeakers
-    ? `${availableSpeakers.filter(x => x.selected).length} of ${availableSpeakers.length} on · ★ plays on needle drop`
+    ? `${availableSpeakers.filter(x => x.selected).length} of ${availableSpeakers.length} on · ★ auto-plays`
     : "";
 
   const noticeText = !s.owntone_up
