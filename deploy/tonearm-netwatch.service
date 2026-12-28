@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconnect Wi-Fi when the router stops answering
+After=NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/tonearm-netwatch
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

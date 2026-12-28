@@ -117,6 +117,7 @@ Rules:
 - **OwnTone unreachable:** the gate keeps running and the UI shows "Speakers not ready". If the gate is still PLAYING when OwnTone returns, the start sequence is re-run. The websocket reconnects with backoff.
 - **Input missing or `arecord` exits:** capture restarts with backoff and the UI shows "Input unavailable". No audio reads as stylus up, so playback ends through the normal quiet timeout.
 - **Default speaker offline or unpaired:** play to the available speakers; the UI flags the rest. Selecting an unpaired speaker reports that it needs pairing.
+- **Host loses the network:** the `tonearm-netwatch` service runs as root, separately from Tonearm, and escalates from reconnecting Wi-Fi to restarting NetworkManager to one reboot per outage. The reboot is recorded on disk first, and is skipped if it cannot be, so a long router outage never becomes a reboot loop.
 - **Pipe writes stall:** the bounded queue (30 s) drops chunks and logs; capture and the gate are never blocked.
 
 ## Detection measurements

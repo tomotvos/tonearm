@@ -51,4 +51,5 @@ systemctl enable owntone
 systemctl restart owntone
 systemctl enable tonearm
 systemctl restart tonearm
+"$SRC/deploy/harden.sh"
 systemctl --no-pager status tonearm

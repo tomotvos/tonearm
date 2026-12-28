@@ -58,9 +58,28 @@ The installer:
 - creates the named pipe `/srv/music/Turntable`, which OwnTone indexes as a "Turntable" track;
 - sets `pipe_autostart = false` in `/etc/owntone.conf`, so only Tonearm starts pipe playback;
 - installs `tonearm.service` and enables it and OwnTone to start at boot;
-- restarts OwnTone and Tonearm.
+- restarts OwnTone and Tonearm;
+- runs `deploy/harden.sh`, which sets the host up to run unattended (see [Staying online](#staying-online)).
 
 To upgrade, pull the latest code and run the installer again. Settings are kept.
+
+### Staying online
+
+`deploy/harden.sh` can also be run by itself with `sudo`. It:
+
+- keeps system logs across restarts, up to 200 MB;
+- makes systemd always restart OwnTone and Avahi (speaker discovery) if they stop;
+- on hosts whose Wi-Fi is managed by NetworkManager, turns off Wi-Fi power saving, removes the limit on reconnect attempts, and installs the `tonearm-netwatch` service.
+
+`tonearm-netwatch` checks the router every minute. **It can reboot the host:**
+
+| Router unreachable for | Action |
+|---|---|
+| 3 minutes | Reconnect Wi-Fi |
+| 6 minutes | Restart NetworkManager |
+| 15 minutes | Reboot, at most once per outage |
+
+After that it keeps repeating the first two steps. To see what it did, run `journalctl -u tonearm-netwatch`. To turn it off, run `sudo systemctl disable --now tonearm-netwatch`.
 
 ### 2. Set up
 
@@ -156,7 +175,7 @@ The UI is plain HTML, CSS and JavaScript in `web/`, with no build step.
 | `tonearm/service.py` | Wires capture, gate, pipe and OwnTone together |
 | `tonearm/api.py` | REST, SSE and static files |
 | `tonearm/settings.py` | Persisted settings |
-| `deploy/` | Installer and systemd unit |
+| `deploy/` | Installer, systemd units, host hardening and the network watchdog |
 | `docs/design.md` | Design: detection, state machine, OwnTone interaction |
 | `docs/ux/mockup.html` | Original UI mockup |
 | `docs/ux/wordmark.svg` | README wordmark, generated from the Yellowtail typeface |
